@@ -1,4 +1,5 @@
 ```bash
+#!/usr/bin/env bash -e
 STYLE_GREEN="\e[32m"
 STYLE_YELLOW="\e[33m"
 STYLE_RED="\e[91m"
