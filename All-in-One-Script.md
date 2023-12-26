@@ -1,0 +1,281 @@
+```bash
+STYLE_GREEN="\e[32m"
+STYLE_YELLOW="\e[33m"
+STYLE_RED="\e[91m"
+STYLE_CYAN="\e[36m"
+STYLE_RESET="\e[39m"
+LOGGING_LEVEL=info
+
+style::green() { echo -e "$STYLE_GREEN$@$STYLE_RESET"
+}
+style::yellow() { echo -e "$STYLE_YELLOW$@$STYLE_RESET"
+}
+style::red() { echo -e "$STYLE_RED$@$STYLE_RESET"
+}
+style::cyan() { echo -e "$STYLE_CYAN$@$STYLE_RESET"
+}
+
+
+# ----------------------------------------------------------------
+# Logging message at info level
+# ----------------------------------------------------------------
+log::info() { echo $(style::green  "[INFO]") $@
+}
+# ----------------------------------------------------------------
+# Logging message at warning level
+# ----------------------------------------------------------------
+log::warn() { echo $(style::yellow "[WARN] $@")
+}
+# ----------------------------------------------------------------
+# Logging message at fatal level
+# ----------------------------------------------------------------
+log::fatal() { echo $(style::red "[FATA] $@"); exit 1
+}
+# ----------------------------------------------------------------
+# Logging a verbose message
+# ----------------------------------------------------------------
+log::verbose() { 
+  log::is_verbose_enabled && echo $(style::cyan "VERBOSE: $@") || true
+}
+# ----------------------------------------------------------------
+# Check if we're in verbose mode or lower level logging
+# ----------------------------------------------------------------
+log::is_verbose_enabled() {
+  [[ $LOGGING_LEVEL =~ debug|verbose ]]
+}
+# ----------------------------------------------------------------
+# Check if we're in debug mode
+# ----------------------------------------------------------------
+log::is_debug_enabled() {
+  [[ $LOGGING_LEVEL =~ debug ]]
+}
+
+# ----------------------------------------------------------------
+# Check if specified commands exists
+# #@: commands separated with spaces
+# ----------------------------------------------------------------
+test::cmd() {
+  while [ $# -gt 0 ]; do
+    command -v $1 >/dev/null 2>&1 && shift || return
+  done
+  return 0
+}
+
+declare -A network_facts
+# ----------------------------------------------------------------
+# Get uuids of all active connections
+# Scope: private
+# ----------------------------------------------------------------
+network__get_active_uuids() {
+  nmcli -get-values UUID conn show --active
+}
+
+# ----------------------------------------------------------------
+# Get ipv4 method, the possible value might be auto or manual
+# $1 -> network uuid
+# Scope: private
+# ----------------------------------------------------------------
+network__get_ipv4_method_of() {
+  nmcli -terse conn show uuid $1 \
+    | grep ipv4.method \
+    | awk -F '[:/]' '{print $2}'
+}
+
+# ----------------------------------------------------------------
+# Gather network uuid with auto ipv4 method
+# Scope: private
+# ----------------------------------------------------------------
+network__gather_uuid_with_auto_method() {
+  log::info "Gathering facts for networks..."
+  for uuid in $(network__get_active_uuids); do
+    [[ "auto" = $(network__get_ipv4_method_of $uuid) ]] && {
+      network_facts[uuid]=$uuid
+      return
+    }
+  done
+  log::fatal "Failed to locate correct network interface."
+}
+
+# ----------------------------------------------------------------
+# Gather dns list of specified network
+# $1 -> network uuid
+# Scope: private
+# ----------------------------------------------------------------
+network__gather_dns_of() {
+  network_facts[dns]=$(nmcli -terse conn show $1 | grep "ipv4.dns:" | cut -d: -f2)
+}
+
+# ----------------------------------------------------------------
+# Gather static ip address
+# Scope: private
+# ----------------------------------------------------------------
+network__gather_static_ip() {
+  network_facts[ip]=$(ip -br -f inet addr | grep 192 | awk -F'[ /]+' '{print $3}')
+}
+
+# ----------------------------------------------------------------
+# Check if any of the facts is absent
+# Scope: private
+# ----------------------------------------------------------------
+network__facts_absent() {
+  [[ -z ${network_facts[uuid]} ]] || \
+  [[ -z ${network_facts[dns]}  ]] || \
+  [[ -z ${network_facts[ip]}   ]]
+}
+
+# ----------------------------------------------------------------
+# Gather all facts for network info, including
+# 1. uuid      -> exported to network_facts[uuid]
+# 2. static ip -> exported to network_facts[ip]
+# 3. dns list  -> exported to network_facts[dns]
+# ----------------------------------------------------------------
+network::gather_facts() {
+  if network__facts_absent; then
+    [[ -n ${network_facts[uuid]} ]] || network__gather_uuid_with_auto_method
+    [[ -n ${network_facts[dns]}  ]] || network__gather_dns_of ${network_facts[uuid]}
+    [[ -n ${network_facts[ip]}   ]] || network__gather_static_ip
+
+    if log::is_verbose_enabled; then
+      log::verbose "network_facts:"
+      for key in ${!network_facts[@]}; do
+        log::verbose "$key -> ${network_facts[$key]}"
+      done | column -t
+    fi
+  fi
+}
+
+# ----------------------------------------------------------------
+# Resolve DNS issue in China
+# ----------------------------------------------------------------
+network::resolve_dns() {
+  network::gather_facts
+  
+  [[ -n ${network_facts[dns]} && -n ${network_facts[uuid]} ]] || {
+    log::info "Resolving dns..."
+    for nameserver in $(cat /vagrant/etc/nameserver.conf); do
+      log::verbose "Adding nameserver $nameserver..."
+      nmcli con mod ${network_facts[uuid]} +ipv4.dns $nameserver
+    done
+
+    log::verbose "Restarting network manager..."
+    systemctl restart NetworkManager
+  }
+}
+
+env_file="/etc/profile.d/libcomn.sh"
+# ----------------------------------------------------------------
+# Set up environment variables
+# PARAMETERS
+# $1 -> synopsis
+# $2 -> export statement
+# ----------------------------------------------------------------
+setup::add_context() {
+  if [[ -n $2 ]]; then
+    grep "$2" $env_file > /dev/null 2>&1 || {
+      log::verbose "Setting up environment for $1..."
+      echo "$2" >> $env_file
+      source /etc/profile > /dev/null
+    }
+  else
+    log::fatal "Context details not provided."
+  fi
+}
+
+# ----------------------------------------------------------------
+# Remove environment context
+# PARAMETERS
+# $1 -> keyword
+# ----------------------------------------------------------------
+setup::del_context() {
+  log::verbose "Deleting environment for keyword $1..."
+  sed -i -e "/$1/d" $env_file
+  source /etc/profile > /dev/null
+}
+
+# ----------------------------------------------------------------
+# Execute command as vagrant
+# ----------------------------------------------------------------
+vg::exec() {
+  [[ "root" = $(whoami) ]] && su vagrant -c "$@" || $@
+}
+
+# ----------------------------------------------------------------
+# Execute command as root. User vagrant can become root via sudo
+# ----------------------------------------------------------------
+vg::sudo_exec() {
+  local context="$MODULE_ROOT/vagrant.sh"
+  [[ "root" = $(whoami) ]] && $@ || sudo bash -c ". $context && $@"
+}
+
+# ----------------------------------------------------------------
+# Change owner to vagrant
+# ----------------------------------------------------------------
+vg::chown() {
+  vg::sudo_exec "chown -R vagrant:vagrant $1"
+}
+
+# ----------------------------------------------------------------
+# Fix the following error that will cause all running containers stopped unexpectly.
+# ERRO[0000] Refreshing container <containerID>: 
+# error acquiring lock 0 for container <containerID>: file exists
+# ---
+# Issue: https://github.com/containers/podman/issues/16784#issuecomment-1711364992
+# ----------------------------------------------------------------
+vg::enable_linger() {
+  vg::sudo_exec "loginctl enable-linger vagrant"
+}
+
+# ----------------------------------------------------------------
+# Append content to vagrant's context
+# ----------------------------------------------------------------
+vg::env() {
+  vg::exec "echo \"$@\" >> \$HOME/.bashrc"
+}
+
+IS_QUIET=$(log::is_verbose_enabled || printf -- "-q")
+
+# ----------------------------------------------------------------
+# Make cache for repo (right after accelerating repo...)
+# Scope: private
+# ----------------------------------------------------------------
+accelerator__make_cache() {
+  log::info "Making cache. This may take a few seconds..."
+  dnf $IS_QUIET makecache
+}
+
+# ----------------------------------------------------------------
+# Change repo mirror to aliyun
+# ----------------------------------------------------------------
+accelerator::repo_rocky9() {
+  grep aliyun /etc/yum.repos.d/rocky.repo > /dev/null 2>&1 || {
+    log::info "Accelerating base repo..."
+    # https://developer.aliyun.com/mirror/rockylinux
+    sed -i.bak \
+      -e 's|^mirrorlist=|#mirrorlist=|g' \
+      -e 's|^#baseurl=http://dl.rockylinux.org/$contentdir|baseurl=https://mirrors.aliyun.com/rockylinux|g' \
+      /etc/yum.repos.d/rocky*.repo
+    accelerator__make_cache
+  }
+}
+
+# ----------------------------------------------------------------
+# Install and accelerate epel repo
+# Scope: private
+# ----------------------------------------------------------------
+installer::epel_rocky9() {
+  dnf list installed "epel*" > /dev/null 2>&1 || {
+    log::info "Installing epel-release..."
+    dnf install $QUIET_FLAG_Q -y \
+      https://mirrors.aliyun.com/epel/epel-release-latest-9.noarch.rpm >$QUIET_STDOUT
+    
+    log::info "Accelerating epel repo..."
+    # https://developer.aliyun.com/mirror/epel/?spm=a2c6h.25603864.0.0.43455993b5QGRS
+    rm -f /etc/yum.repos.d/epel-cisco-openh264.repo
+    sed -i.bak \
+      -e 's|^#baseurl=https://download.example/pub|baseurl=https://mirrors.aliyun.com|' \
+      -e 's|^metalink|#metalink|' \
+      /etc/yum.repos.d/epel*
+    accelerator__make_cache
+  }
+}
+```
